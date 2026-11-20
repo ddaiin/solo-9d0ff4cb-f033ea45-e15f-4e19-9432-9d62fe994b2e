@@ -193,6 +193,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(service.switch_job(dbp, int(m.group(1)), printer))
             return
 
+        m = re.fullmatch(r"/api/printers/([A-Za-z0-9_-]+)/collect", path)
+        if m:
+            handover, created = service.collect_tray(
+                dbp, m.group(1), data.get("expected"), data.get("request_id")
+            )
+            # 新开立 201；同一笔取纸重试返回原交接单 200。
+            self._json(handover, 201 if created else 200)
+            return
+
         self._json({"error": "接口不存在", "code": "not_found"}, 404)
 
 

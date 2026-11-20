@@ -20,6 +20,10 @@ from . import db
 MAX_TITLE = 200
 MAX_PAGE_CONTENT = 20000
 
+# 每台打印机的出纸托盘最多放 3 张；满盘必须先整叠取走再印下一张。
+TRAY_CAPACITY = 3
+MAX_REQUEST_ID = 120
+
 STATUS_LABELS = {
     "draft": "草稿",
     "ready": "已入队",
@@ -102,6 +106,68 @@ def _printer_is_free(conn: sqlite3.Connection, printer_id: str) -> bool:
 
 def _require_printer(conn: sqlite3.Connection, printer_id: str) -> sqlite3.Row:
     return _require(conn, "SELECT * FROM printers WHERE id = ?", (printer_id,))
+
+
+# --------------------------------------------------------------------------
+# 出纸托盘
+# --------------------------------------------------------------------------
+
+
+def _tray_items(conn: sqlite3.Connection, printer_id: str) -> list[sqlite3.Row]:
+    """盘内（未取走）的纸，按入盘先后排列。"""
+    return conn.execute(
+        "SELECT * FROM tray_items WHERE printer_id = ? AND collected_at IS NULL "
+        "ORDER BY id",
+        (printer_id,),
+    ).fetchall()
+
+
+def _tray_count(conn: sqlite3.Connection, printer_id: str) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM tray_items "
+        "WHERE printer_id = ? AND collected_at IS NULL",
+        (printer_id,),
+    ).fetchone()[0]
+
+
+def _tray_foreign_jobs(
+    conn: sqlite3.Connection, printer_id: str, job_id: int
+) -> list[int]:
+    """盘内属于其他作业的作业号；有别单的纸时这台机不能开打或接续单。"""
+    rows = conn.execute(
+        "SELECT DISTINCT job_id FROM tray_items "
+        "WHERE printer_id = ? AND collected_at IS NULL AND job_id != ? "
+        "ORDER BY job_id",
+        (printer_id, job_id),
+    ).fetchall()
+    return [r["job_id"] for r in rows]
+
+
+def _stack_into_tray(conn: sqlite3.Connection, attempt: sqlite3.Row) -> None:
+    """完整出纸放入出纸托盘；与出纸记录在同一事务生效。"""
+    if _tray_count(conn, attempt["printer_id"]) >= TRAY_CAPACITY:
+        # 正常流程在出正面前已拦截满盘，这里只是兜底。
+        raise ServiceError(
+            f"出纸托盘已满（{TRAY_CAPACITY} 张），请先整叠取走盘内纸张再印下一张",
+            code="tray_full",
+        )
+    conn.execute(
+        """
+        INSERT INTO tray_items
+            (printer_id, job_id, attempt_id, sheet_no, front_page, back_page,
+             stacked_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            attempt["printer_id"],
+            attempt["job_id"],
+            attempt["id"],
+            attempt["sheet_no"],
+            attempt["front_page"],
+            attempt["back_page"],
+            now_iso(),
+        ),
+    )
 
 
 def _new_attempt(
@@ -254,6 +320,12 @@ def start_job(db_path: str, job_id: int, printer_id: str) -> dict[str, Any]:
             raise ServiceError(f"作业当前为“{STATUS_LABELS.get(job['status'], job['status'])}”，不能开始")
         if not _printer_is_free(conn, printer_id):
             raise ServiceError("该打印机正忙", code="printer_busy")
+        foreign = _tray_foreign_jobs(conn, printer_id, job_id)
+        if foreign:
+            raise ServiceError(
+                f"出纸托盘内还有作业 #{foreign[0]} 的纸，请先整叠取走再开打",
+                code="tray_occupied",
+            )
         ts = now_iso()
         try:
             cur = conn.execute(
@@ -304,6 +376,12 @@ def print_side(
         if side == "front":
             if attempt["front_printed"]:
                 raise ServiceError("当前纸张正面已经打印")
+            # 新一张纸开印前托盘必须留有空位；满盘先取纸再印下一张。
+            if _tray_count(conn, attempt["printer_id"]) >= TRAY_CAPACITY:
+                raise ServiceError(
+                    f"出纸托盘已满（{TRAY_CAPACITY} 张），请先整叠取走盘内纸张再印下一张",
+                    code="tray_full",
+                )
             conn.execute(
                 "UPDATE sheet_attempts SET front_printed = 1, front_printed_at = ? WHERE id = ?",
                 (ts, attempt["id"]),
@@ -332,6 +410,8 @@ def print_side(
                 "UPDATE sheet_attempts SET status = 'complete', ended_at = ? WHERE id = ?",
                 (ts, attempt["id"]),
             )
+            # 完整出纸与入盘在同一事务生效；半张作废的纸不入盘。
+            _stack_into_tray(conn, refreshed)
             _advance_after_sheet(conn, job_id)
         return _serialize_job(conn, _get_job(conn, job_id))
 
@@ -427,6 +507,12 @@ def switch_job(
             raise ServiceError("换机必须选择另一台打印机", status=400, code="same_printer")
         if not _printer_is_free(conn, target_id):
             raise ServiceError("备机正忙，无法接收续单", code="printer_busy")
+        foreign = _tray_foreign_jobs(conn, target_id, job_id)
+        if foreign:
+            raise ServiceError(
+                f"备机出纸托盘内还有作业 #{foreign[0]} 的纸，请先整叠取走再接续单",
+                code="tray_occupied",
+            )
 
         next_sheet = job["next_sheet"]
         if next_sheet > job["total_sheets"]:
@@ -456,6 +542,83 @@ def switch_job(
         # 半张已作废，续单从首张未完整出纸处重新打印两面。
         _new_attempt(conn, _get_job(conn, job_id), segment, next_sheet)
         return _serialize_job(conn, _get_job(conn, job_id))
+
+
+def collect_tray(
+    db_path: str,
+    printer_id: str,
+    expected: Any,
+    request_id: Any,
+) -> tuple[dict[str, Any], bool]:
+    """整叠取走托盘内的纸并开立交接单，返回 (交接单, 是否新开立)。
+
+    - expected 是页面所见的盘内纸张编号（attempt_id）清单；与实际不符时
+      拒绝取纸、盘内记录原样保留，让文印员重新核对；
+    - request_id 是幂等键：同一笔取纸重试直接返回原交接单，不重复核销；
+    - 核销盘内纸张与开立交接单在同一事务生效。
+    """
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise ServiceError("缺少取纸请求号 request_id", status=400, code="invalid_field")
+    request_id = request_id.strip()
+    if len(request_id) > MAX_REQUEST_ID:
+        raise ServiceError("取纸请求号过长", status=400, code="invalid_field")
+    if not isinstance(expected, (list, tuple)):
+        raise ServiceError(
+            "请提交页面所见的盘内纸张清单 expected", status=400, code="invalid_field"
+        )
+    expected_ids: set[int] = set()
+    for value in expected:
+        if isinstance(value, bool):
+            raise ServiceError("expected 必须是纸张编号列表", status=400, code="invalid_field")
+        try:
+            expected_ids.add(int(value))
+        except (TypeError, ValueError):
+            raise ServiceError("expected 必须是纸张编号列表", status=400, code="invalid_field")
+
+    with db.transaction(db_path) as conn:
+        _require_printer(conn, printer_id)
+        # 同一笔取纸重试：按 request_id 找回原交接单，不重复核销。
+        existing = conn.execute(
+            "SELECT * FROM handovers WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if existing is not None:
+            if existing["printer_id"] != printer_id:
+                raise ServiceError(
+                    "该取纸请求号已在另一台打印机使用", code="request_conflict"
+                )
+            return _handover_dict(conn, existing), False
+
+        items = _tray_items(conn, printer_id)
+        if not items:
+            raise ServiceError("托盘内没有纸，无需取走", status=400, code="empty_tray")
+        actual_ids = sorted(item["attempt_id"] for item in items)
+        if actual_ids != sorted(expected_ids):
+            raise ServiceError(
+                "盘内纸张与页面所见不同，请刷新后重新核对",
+                code="tray_mismatch",
+            )
+
+        ts = now_iso()
+        cur = conn.execute(
+            "INSERT INTO handovers(printer_id, request_id, sheet_count, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (printer_id, request_id, len(items), ts),
+        )
+        handover_id = cur.lastrowid
+        for item in items:
+            conn.execute(
+                "INSERT INTO handover_items(handover_id, attempt_id, job_id, sheet_no) "
+                "VALUES (?, ?, ?, ?)",
+                (handover_id, item["attempt_id"], item["job_id"], item["sheet_no"]),
+            )
+        placeholders = ", ".join("?" for _ in items)
+        conn.execute(
+            f"UPDATE tray_items SET collected_at = ?, handover_id = ? "
+            f"WHERE id IN ({placeholders})",
+            (ts, handover_id, *[item["id"] for item in items]),
+        )
+        handover = _require(conn, "SELECT * FROM handovers WHERE id = ?", (handover_id,))
+        return _handover_dict(conn, handover), True
 
 
 # --------------------------------------------------------------------------
@@ -543,7 +706,11 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
         "AND status IN ('active', 'jammed') ORDER BY id DESC LIMIT 1",
         (printer["id"],),
     ).fetchone()
+    tray = _tray_items(conn, printer["id"])
     out = _row(printer)
+    out["tray"] = [_tray_item_dict(conn, item) for item in tray]
+    out["tray_capacity"] = TRAY_CAPACITY
+    out["tray_full"] = len(tray) >= TRAY_CAPACITY
     out["job_id"] = None
     out["job_title"] = None
     out["segment_id"] = None
@@ -570,6 +737,48 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
     return out
 
 
+def _tray_item_dict(conn: sqlite3.Connection, item: sqlite3.Row) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT d.title FROM jobs j JOIN documents d ON d.id = j.document_id "
+        "WHERE j.id = ?",
+        (item["job_id"],),
+    ).fetchone()
+    return {
+        "attempt_id": item["attempt_id"],
+        "job_id": item["job_id"],
+        "job_title": row["title"] if row else "",
+        "sheet_no": item["sheet_no"],
+        "front_page": item["front_page"],
+        "back_page": item["back_page"],
+        "stacked_at": item["stacked_at"],
+    }
+
+
+def _handover_dict(conn: sqlite3.Connection, handover: sqlite3.Row) -> dict[str, Any]:
+    printer = conn.execute(
+        "SELECT name FROM printers WHERE id = ?", (handover["printer_id"],)
+    ).fetchone()
+    sheets = [
+        {
+            "job_id": r["job_id"],
+            "sheet_no": r["sheet_no"],
+            "front_page": r["front_page"],
+            "back_page": r["back_page"],
+        }
+        for r in conn.execute(
+            "SELECT hi.job_id, hi.sheet_no, t.front_page, t.back_page "
+            "FROM handover_items hi "
+            "JOIN tray_items t ON t.attempt_id = hi.attempt_id "
+            "WHERE hi.handover_id = ? ORDER BY hi.job_id, hi.sheet_no",
+            (handover["id"],),
+        )
+    ]
+    out = _row(handover)
+    out["printer_name"] = printer["name"] if printer else handover["printer_id"]
+    out["sheets"] = sheets
+    return out
+
+
 def get_state(db_path: str) -> dict[str, Any]:
     with db.reading(db_path) as conn:
         documents = [
@@ -590,11 +799,16 @@ def get_state(db_path: str) -> dict[str, Any]:
                 "SELECT * FROM sheet_attempts ORDER BY id DESC LIMIT 500"
             )
         ]
+        handovers = [
+            _handover_dict(conn, h)
+            for h in conn.execute("SELECT * FROM handovers ORDER BY id DESC LIMIT 50")
+        ]
         return {
             "documents": documents,
             "jobs": jobs,
             "printers": printers,
             "records": attempts,
+            "handovers": handovers,
             "server_time": now_iso(),
         }
 

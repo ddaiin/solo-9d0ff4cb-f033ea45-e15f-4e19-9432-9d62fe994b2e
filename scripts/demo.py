@@ -1,4 +1,4 @@
-"""命令行演示：跑通“半张卡纸”和“停稳前出纸”两条验收路径。
+"""命令行演示：跑通“半张卡纸”“停稳前出纸”“托盘满取纸”三条验收路径。
 
 用法：
     python3 scripts/demo.py [数据库路径]
@@ -68,6 +68,23 @@ def main() -> int:
             _, job = post(f"/api/jobs/{job_id}/print", {"side": side, "sheet_no": no})
         return job
 
+    def collect_all(printer_id, key):
+        """整叠取走该机托盘内的纸（若有），打印交接单。"""
+        _, state = call(base, "GET", "/api/state")
+        tray = next(p for p in state["printers"] if p["id"] == printer_id)["tray"]
+        if not tray:
+            return None
+        expected = [t["attempt_id"] for t in tray]
+        code, handover = post(
+            f"/api/printers/{printer_id}/collect",
+            {"request_id": key, "expected": expected},
+        )
+        if code in (200, 201):
+            sheets = "、".join(f"作业#{s['job_id']} 第{s['sheet_no']}张" for s in handover["sheets"])
+            print(f"  取走 {printer_id} 整叠 -> 交接单 #{handover['id']}：{sheets}")
+            return handover
+        return None
+
     try:
         show("试跑一：半张卡纸 → 停稳 → 换机续印（6 页 / 3 张）")
         job_id = make_job("半张卡纸演示", 6)
@@ -89,6 +106,9 @@ def main() -> int:
         sheet(job_id, 3)
         _, job = call(base, "GET", f"/api/jobs/{job_id}")
         print(f"  作业状态 {job['status']}，完整出纸 {job['printed_sheets']}/{job['total_sheets']} 张")
+        print("  作业完成，取走两台机托盘内的纸（原机留纸不取会挡住新作业）")
+        collect_all("P1", "demo-clean-1-p1")
+        collect_all("P2", "demo-clean-1-p2")
 
         show("试跑二：停稳前完整出纸都算数（8 页 / 4 张）")
         job2 = make_job("停稳前出纸演示", 8)
@@ -106,6 +126,35 @@ def main() -> int:
         sheet(job2, 4)
         _, job = call(base, "GET", f"/api/jobs/{job2}")
         print(f"  作业状态 {job['status']}，完整出纸 {job['printed_sheets']}/{job['total_sheets']} 张")
+        collect_all("P1", "demo-clean-2-p1")
+        collect_all("P2", "demo-clean-2-p2")
+
+        show("试跑三：托盘满 → 整叠取走 → 续印（8 页 / 4 张）")
+        job3 = make_job("托盘满演示", 8)
+        post(f"/api/jobs/{job3}/start", {"printer_id": "P1"})
+        for no in (1, 2, 3):
+            sheet(job3, no)
+        print("  已完整出 3 张，托盘已满")
+        code, _ = post(f"/api/jobs/{job3}/print", {"side": "front", "sheet_no": 4})
+        print(f"  盘满出第 4 张 -> {code}（应被拒绝，先取纸）")
+        _, state = call(base, "GET", "/api/state")
+        tray = next(p for p in state["printers"] if p["id"] == "P1")["tray"]
+        expected = [t["attempt_id"] for t in tray]
+        code, handover = post(
+            "/api/printers/P1/collect", {"request_id": "demo-collect-1", "expected": expected}
+        )
+        sheets = "、".join(f"作业#{s['job_id']} 第{s['sheet_no']}张" for s in handover["sheets"])
+        print(f"  整叠取走 -> 交接单 #{handover['id']}（{handover['sheet_count']} 张）：{sheets}")
+        code, again = post(
+            "/api/printers/P1/collect", {"request_id": "demo-collect-1", "expected": expected}
+        )
+        print(f"  同一笔取纸重试 -> 交接单 #{again['id']}（应为同一单）")
+        sheet(job3, 4)
+        _, job = call(base, "GET", f"/api/jobs/{job3}")
+        print(
+            f"  作业状态 {job['status']}，装订清单 "
+            f"{[c['sheet_no'] for c in job['collation']]}（取走的纸照常列入）"
+        )
 
         show("出纸记录（网页“出纸记录”表同源）")
         _, state = call(base, "GET", "/api/state")
@@ -115,6 +164,10 @@ def main() -> int:
                 f"  作业#{rec['job_id']} {rec['printer_name']} 第{rec['sheet_no']}张 "
                 f"正{rec['front_page']}/背{back} {rec['label']} {rec['scrap_reason'] or ''}"
             )
+        print("交接单：")
+        for h in reversed(state["handovers"]):
+            sheets = "、".join(f"作业#{s['job_id']} 第{s['sheet_no']}张" for s in h["sheets"])
+            print(f"  交接单 #{h['id']} {h['printer_name']} {h['sheet_count']} 张：{sheets}")
         print(f"\n数据库：{db_path}")
         return 0
     finally:

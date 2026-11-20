@@ -1,6 +1,6 @@
 "use strict";
 
-const state = { data: null, editingDocId: null, busy: false, clearPageDraft: false, focusPage: false };
+const state = { data: null, editingDocId: null, busy: false, clearPageDraft: false, focusPage: false, collectKeys: {} };
 
 const STATUS_TEXT = {
   draft: "草稿",
@@ -200,6 +200,59 @@ function renderDocuments() {
 
 // ---------------------------------------------------------------- 打印机
 
+function newRequestId() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  return "web-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+}
+
+async function collectTray(printer) {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    // 同一笔取纸沿用同一请求号：失败重试时服务器返回原交接单，不重复核销。
+    const key = state.collectKeys[printer.id] || newRequestId();
+    state.collectKeys[printer.id] = key;
+    const expected = (printer.tray || []).map((t) => t.attempt_id);
+    try {
+      const res = await api("POST", `/api/printers/${printer.id}/collect`, { request_id: key, expected });
+      delete state.collectKeys[printer.id];
+      const sheets = res.sheets.map((s) => `作业#${s.job_id} 第${s.sheet_no}张`).join("、");
+      showBanner(`交接单 #${res.id}（${res.printer_name} · ${res.sheet_count} 张）：${sheets}`, "ok");
+    } catch (err) {
+      showBanner(err.message);
+    }
+    await refresh();
+  } finally {
+    state.busy = false;
+  }
+}
+
+function trayBlock(printer) {
+  const tray = printer.tray || [];
+  const block = el("div", { class: "tray" });
+  block.append(el("div", { class: "tray-head" },
+    el("b", { text: `出纸托盘 ${tray.length}/${printer.tray_capacity}` }),
+    printer.tray_full ? el("span", { class: "badge jammed", text: "已满，先取纸" }) : null,
+  ));
+  if (!tray.length) {
+    block.append(el("div", { class: "muted", text: "盘内没有纸。" }));
+  } else {
+    const list = el("ul", { class: "tray-list" });
+    for (const item of tray) {
+      const back = item.back_page === null ? "背留白" : `背${item.back_page}`;
+      list.append(el("li", { text: `#${item.job_id} 《${item.job_title}》 第${item.sheet_no}张（正${item.front_page} / ${back}）` }));
+    }
+    block.append(list);
+    block.append(el("div", { class: "actions" },
+      el("button", { class: "small", type: "button", text: `确认整叠取走（${tray.length} 张）`,
+        onclick: () => collectTray(printer) }),
+    ));
+  }
+  return block;
+}
+
 function attemptLine(attempt) {
   if (!attempt) return el("div", { class: "muted", text: "当前没有待出纸的纸张。" });
   const front = attempt.front_printed ? "已出" : "待出";
@@ -220,6 +273,7 @@ function renderPrinters() {
   for (const printer of printers) {
     const panel = el("div", { class: "printer" });
     const activeJob = printer.job_id ? jobs.find((j) => j.id === printer.job_id) : null;
+    const tray = printer.tray || [];
     panel.append(el("div", { class: "head" },
       el("span", { class: "name", text: printer.name }),
       badge(printer.state === "idle" ? "queued" : (printer.state === "printing" ? "active" : "jammed"),
@@ -227,26 +281,32 @@ function renderPrinters() {
     ));
 
     if (printer.state === "idle") {
-      panel.append(el("div", { class: "body", text: "空闲，可选择排队中的作业开始打印。" }));
-      const queued = jobs.filter((j) => j.status === "queued");
-      if (queued.length) {
-        const select = el("select", { class: "small" });
-        for (const job of queued) {
-          select.append(el("option", { value: job.id, text: `#${job.id} 《${job.title}》 ${job.page_count} 页` }));
+      if (tray.length) {
+        panel.append(el("div", { class: "body", text: `空闲。托盘内有 ${tray.length} 张别单的纸，整叠取走后才能开打新作业。` }));
+      } else {
+        panel.append(el("div", { class: "body", text: "空闲，可选择排队中的作业开始打印。" }));
+        const queued = jobs.filter((j) => j.status === "queued");
+        if (queued.length) {
+          const select = el("select", { class: "small" });
+          for (const job of queued) {
+            select.append(el("option", { value: job.id, text: `#${job.id} 《${job.title}》 ${job.page_count} 页` }));
+          }
+          panel.append(el("div", { class: "actions" },
+            select,
+            el("button", { class: "small", type: "button", text: "开始打印",
+              onclick: () => act(() => api("POST", `/api/jobs/${select.value}/start`, { printer_id: printer.id }), "已开始打印") }),
+          ));
         }
-        panel.append(el("div", { class: "actions" },
-          select,
-          el("button", { class: "small", type: "button", text: "开始打印",
-            onclick: () => act(() => api("POST", `/api/jobs/${select.value}/start`, { printer_id: printer.id }), "已开始打印") }),
-        ));
       }
     } else if (printer.state === "printing" && activeJob) {
+      const trayBlocksFront = printer.tray_full && printer.attempt && !printer.attempt.front_printed;
       panel.append(
         el("div", { class: "body", text: `#${printer.job_id} 《${printer.job_title}》 · 第 ${printer.next_sheet}/${printer.total_sheets} 张` }),
         attemptLine(printer.attempt),
+        trayBlocksFront ? el("div", { class: "body warn-text", text: "托盘已满：请先在下方托盘确认整叠取走，再印下一张。" }) : null,
         el("div", { class: "actions" },
           el("button", { class: "small", type: "button", text: "出正面",
-            disabled: !printer.attempt || printer.attempt.front_printed ? "" : null,
+            disabled: !printer.attempt || printer.attempt.front_printed || trayBlocksFront ? "" : null,
             onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/print`, { side: "front", sheet_no: printer.next_sheet })) }),
           el("button", { class: "small", type: "button", text: "出背面",
             disabled: !printer.attempt || !printer.attempt.required_back || !printer.attempt.front_printed || printer.attempt.back_printed ? "" : null,
@@ -264,11 +324,22 @@ function renderPrinters() {
         ),
       );
     }
+    panel.append(trayBlock(printer));
     wrap.append(panel);
   }
 }
 
 // ---------------------------------------------------------------- 作业
+
+function switchHint(job) {
+  const lastSeg = job.segments[job.segments.length - 1];
+  if (!lastSeg) return null;
+  const other = state.data.printers.find((p) => p.id !== lastSeg.printer_id);
+  if (!other) return null;
+  const foreign = (other.tray || []).filter((t) => t.job_id !== job.id);
+  if (!foreign.length) return null;
+  return el("span", { class: "muted", text: `${other.name}托盘内有 ${foreign.length} 张别单的纸，取走后才能接续单。` });
+}
 
 function renderJobs() {
   const { jobs } = state.data;
@@ -320,10 +391,33 @@ function renderJobs() {
       el("div", { class: "actions" },
         job.status === "stopped" ? el("button", { class: "small", type: "button", text: "换机派续单",
           onclick: () => act(() => api("POST", `/api/jobs/${job.id}/switch`, {}), "已派续单") }) : null,
+        job.status === "stopped" ? switchHint(job) : null,
         job.status === "jammed" ? el("span", { class: "muted", text: "原机停稳前不能派续单。" }) : null,
       ),
     ));
     wrap.append(card);
+  }
+}
+
+// ---------------------------------------------------------------- 交接单
+
+function renderHandovers() {
+  const wrap = document.getElementById("handovers");
+  wrap.replaceChildren();
+  const { handovers } = state.data;
+  if (!handovers.length) {
+    wrap.append(el("p", { class: "muted", text: "还没有交接单。在打印机托盘确认整叠取走后在此生成。" }));
+    return;
+  }
+  for (const h of handovers) {
+    const sheets = h.sheets.map((s) => `作业#${s.job_id} 第${s.sheet_no}张`).join("、");
+    wrap.append(el("div", { class: "handover" },
+      el("div", {},
+        el("b", { text: `交接单 #${h.id}` }),
+        el("span", { class: "muted", text: ` · ${h.printer_name} · ${fmtTime(h.created_at)} · ${h.sheet_count} 张` }),
+      ),
+      el("div", { class: "sheets", text: sheets }),
+    ));
   }
 }
 
@@ -365,6 +459,7 @@ function render() {
   renderDocuments();
   renderPrinters();
   renderJobs();
+  renderHandovers();
   renderRecords();
 }
 

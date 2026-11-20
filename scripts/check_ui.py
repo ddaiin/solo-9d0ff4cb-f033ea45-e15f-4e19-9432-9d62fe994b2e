@@ -11,7 +11,7 @@ STATIC = os.path.join(ROOT, "printroom", "static")
 # 基础校验：HTML 里引用的静态资源都存在，且关键元素 id 与 JS 一致。
 EXPECTED_IDS = {
     "banner", "doc-form", "doc-title", "doc-editor", "documents",
-    "printers", "jobs", "records", "refresh", "server-time",
+    "printers", "jobs", "handovers", "records", "refresh", "server-time",
 }
 
 

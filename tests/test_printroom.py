@@ -13,6 +13,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from printroom import db as dbmod  # noqa: E402
 from printroom import service  # noqa: E402
 from printroom.server import create_server  # noqa: E402
 
@@ -103,6 +104,15 @@ class BaseCase(unittest.TestCase):
 
     def job(self, job_id: int) -> dict:
         return next(j for j in self.state()["jobs"] if j["id"] == job_id)
+
+    def tray(self, printer_id: str) -> list:
+        return self.printer(printer_id)["tray"]
+
+    def collect(self, printer_id: str, request_id: str, expected: list):
+        return self.srv.post(
+            f"/api/printers/{printer_id}/collect",
+            {"request_id": request_id, "expected": expected},
+        )
 
 
 class DocumentTests(BaseCase):
@@ -358,8 +368,16 @@ class JamTests(BaseCase):
         self.assertEqual(job["current_sheet"], 2)
         self.assertEqual(job["printed_sheets"], 1)
 
-        for sheet in (2, 3, 4):
+        for sheet in (2, 3):
             job = self.print_sheet(job_id, sheet)
+        # 托盘已满（首段的第 1 张 + 续印的第 2、3 张），先整叠取走再印第 4 张
+        p1 = self.printer("P1")
+        self.assertTrue(p1["tray_full"])
+        self.assertEqual([t["sheet_no"] for t in p1["tray"]], [1, 2, 3])
+        code, handover = self.collect("P1", "req-jam-twice", [t["attempt_id"] for t in p1["tray"]])
+        self.assertEqual(code, 201, handover)
+        self.assertEqual(handover["sheet_count"], 3)
+        job = self.print_sheet(job_id, 4)
         self.assertEqual(job["status"], "completed")
         self.assertEqual(job["printed_sheets"], 4)
 
@@ -421,6 +439,246 @@ class EdgeCaseTests(BaseCase):
         job = self.job(job_id)
         collation = [(c["sheet_no"], c["front_page"], c["back_page"]) for c in job["collation"]]
         self.assertEqual(collation, [(1, 1, 2), (2, 3, 4), (3, 5, None)])
+
+
+class TrayTests(BaseCase):
+    """出纸托盘：满盘续印、整叠取走、交接单幂等。"""
+
+    def test_full_tray_blocks_next_sheet_until_collected(self):
+        """满盘先取纸再印下一张；取走的纸照常列入装订清单。"""
+        job_id = self.finalize(self.make_doc("满盘续印", 8))["id"]
+        self.start(job_id, "P1")
+        job = None
+        for sheet in (1, 2, 3):
+            job = self.print_sheet(job_id, sheet)
+        self.assertEqual(job["printed_sheets"], 3)
+
+        p1 = self.printer("P1")
+        self.assertTrue(p1["tray_full"])
+        self.assertEqual(p1["tray_capacity"], 3)
+        self.assertEqual([t["sheet_no"] for t in p1["tray"]], [1, 2, 3])
+        self.assertTrue(all(t["job_id"] == job_id for t in p1["tray"]))
+
+        # 盘满，第 4 张不能开印
+        code, body = self.print_side(job_id, "front", 4)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "tray_full")
+
+        # 整叠取走，交接单给出作业号和张号
+        expected = [t["attempt_id"] for t in p1["tray"]]
+        code, handover = self.collect("P1", "req-full-1", expected)
+        self.assertEqual(code, 201, handover)
+        self.assertEqual(handover["printer_id"], "P1")
+        self.assertEqual(handover["sheet_count"], 3)
+        self.assertEqual(
+            [(s["job_id"], s["sheet_no"]) for s in handover["sheets"]],
+            [(job_id, 1), (job_id, 2), (job_id, 3)],
+        )
+        self.assertEqual(self.tray("P1"), [])
+
+        # 取纸后照常续印
+        job = self.print_sheet(job_id, 4)
+        self.assertEqual(job["status"], "completed")
+        # 取走的 3 张照常列入装订清单
+        self.assertEqual([c["sheet_no"] for c in job["collation"]], [1, 2, 3, 4])
+        # 第 4 张完整出纸后入盘
+        self.assertEqual([t["sheet_no"] for t in self.tray("P1")], [4])
+
+    def test_collect_mismatch_keeps_tray(self):
+        """提交清单与盘内不符：拒绝取纸，盘内记录保留。"""
+        job_id = self.finalize(self.make_doc("核对不符", 4))["id"]
+        self.start(job_id, "P1")
+        self.print_sheet(job_id, 1)
+        job = self.print_sheet(job_id, 2)
+        self.assertEqual(job["status"], "completed")
+        expected = [t["attempt_id"] for t in self.tray("P1")]
+        self.assertEqual(len(expected), 2)
+
+        # 少报一张、多报一张，都被拒绝
+        code, body = self.collect("P1", "req-mm-1", expected[:1])
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "tray_mismatch")
+        code, body = self.collect("P1", "req-mm-2", expected + [999999])
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "tray_mismatch")
+
+        # 盘内记录保留，也没有生成交接单
+        self.assertEqual(len(self.tray("P1")), 2)
+        self.assertEqual(self.state()["handovers"], [])
+
+        # 按页面所见重新核对后取纸成功
+        code, handover = self.collect("P1", "req-mm-3", expected)
+        self.assertEqual(code, 201, handover)
+        self.assertEqual(handover["sheet_count"], 2)
+        self.assertEqual(self.tray("P1"), [])
+
+    def test_collect_retry_returns_original_handover(self):
+        """同一笔取纸重试返回原交接单，不重复核销。"""
+        job_id = self.finalize(self.make_doc("取纸重试", 4))["id"]
+        self.start(job_id, "P1")
+        self.print_sheet(job_id, 1)
+        self.print_sheet(job_id, 2)
+        expected = [t["attempt_id"] for t in self.tray("P1")]
+
+        code, first = self.collect("P1", "req-retry-1", expected)
+        self.assertEqual(code, 201, first)
+        code, second = self.collect("P1", "req-retry-1", expected)
+        self.assertEqual(code, 200, second)
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(second["sheet_count"], first["sheet_count"])
+        self.assertEqual(len(self.state()["handovers"]), 1)
+        self.assertEqual(self.tray("P1"), [])
+
+        # 盘已空，换一个请求号也不能再取
+        code, body = self.collect("P1", "req-retry-2", expected)
+        self.assertEqual(code, 400, body)
+        self.assertEqual(body["code"], "empty_tray")
+
+    def test_empty_tray_collect_rejected(self):
+        code, body = self.collect("P1", "req-empty-1", [])
+        self.assertEqual(code, 400, body)
+        self.assertEqual(body["code"], "empty_tray")
+
+    def test_foreign_sheets_block_start_and_switch(self):
+        """盘里有别单的纸：不能开打，也不能接续单；本单的纸不挡接续。"""
+        job1 = self.finalize(self.make_doc("留纸作业", 6))["id"]
+        job2 = self.finalize(self.make_doc("占位作业", 2))["id"]
+        job3 = self.finalize(self.make_doc("后续作业", 2))["id"]
+
+        self.start(job1, "P1")
+        self.print_sheet(job1, 1)  # P1 盘内留下 job1 第 1 张
+        self.print_side(job1, "front", 2)
+        self.srv.post(f"/api/jobs/{job1}/jam")
+        self.srv.post(f"/api/jobs/{job1}/stop")
+
+        # job2 在 P2 打完，P2 盘内留下 job2 的纸
+        self.start(job2, "P2")
+        job = self.print_sheet(job2, 1)
+        self.assertEqual(job["status"], "completed")
+
+        # job1 换机只能去 P2，但 P2 盘内有别单的纸
+        code, body = self.srv.post(f"/api/jobs/{job1}/switch", {})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "tray_occupied")
+
+        # job3 也不能在 P1 开打（P1 盘内有 job1 的纸）
+        code, body = self.srv.post(f"/api/jobs/{job3}/start", {"printer_id": "P1"})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "tray_occupied")
+
+        # 取走 P2 的纸后，job1 成功换机到 P2
+        code, handover = self.collect(
+            "P2", "req-foreign-p2", [t["attempt_id"] for t in self.tray("P2")]
+        )
+        self.assertEqual(code, 201, handover)
+        self.assertEqual(
+            [(s["job_id"], s["sheet_no"]) for s in handover["sheets"]], [(job2, 1)]
+        )
+        code, job = self.srv.post(f"/api/jobs/{job1}/switch", {})
+        self.assertEqual(code, 200, job)
+
+        # job1 在 P2 再次卡纸停稳；换回 P1 时盘内是本单自己的纸，允许接续
+        self.print_side(job1, "front", 2)
+        self.srv.post(f"/api/jobs/{job1}/jam")
+        self.srv.post(f"/api/jobs/{job1}/stop")
+        code, job = self.srv.post(f"/api/jobs/{job1}/switch", {})
+        self.assertEqual(code, 200, job)
+        cont = [s for s in job["segments"] if s["kind"] == "continuation"]
+        self.assertEqual(cont[-1]["printer_id"], "P1")
+
+        # job1 在 P1 续印完成（盘内累计 3 张，恰好满盘）
+        job = self.print_sheet(job1, 2)
+        job = self.print_sheet(job1, 3)
+        self.assertEqual(job["status"], "completed")
+        self.assertTrue(self.printer("P1")["tray_full"])
+
+        # 取走 P1 的纸后，job3 可以开打
+        code, handover = self.collect(
+            "P1", "req-foreign-p1", [t["attempt_id"] for t in self.tray("P1")]
+        )
+        self.assertEqual(code, 201, handover)
+        self.assertEqual(handover["sheet_count"], 3)
+        code, job = self.srv.post(f"/api/jobs/{job3}/start", {"printer_id": "P1"})
+        self.assertEqual(code, 200, job)
+
+    def test_interleaved_print_collect_retry_and_restart(self):
+        """出纸与取纸重试交错；重启后盘内纸和交接单都可查。"""
+        job_id = self.finalize(self.make_doc("交错取纸", 8))["id"]
+        self.start(job_id, "P1")
+        for sheet in (1, 2, 3):
+            self.print_sheet(job_id, sheet)
+        expected1 = [t["attempt_id"] for t in self.tray("P1")]
+        code, h1 = self.collect("P1", "req-mix-1", expected1)
+        self.assertEqual(code, 201, h1)
+
+        # 取纸后继续出第 4 张，作业完成，第 4 张入盘
+        job = self.print_sheet(job_id, 4)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual([t["sheet_no"] for t in self.tray("P1")], [4])
+
+        # 重启：盘内的第 4 张与交接单 h1 都在
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+        self.assertEqual([t["sheet_no"] for t in self.tray("P1")], [4])
+        self.assertEqual(len(self.state()["handovers"]), 1)
+
+        # 重启后旧请求号重试仍返回原交接单，不吞掉盘内的第 4 张
+        code, h1_again = self.collect("P1", "req-mix-1", expected1)
+        self.assertEqual(code, 200, h1_again)
+        self.assertEqual(h1_again["id"], h1["id"])
+        self.assertEqual(h1_again["sheet_count"], 3)
+        self.assertEqual([t["sheet_no"] for t in self.tray("P1")], [4])
+
+        # 新请求号取走第 4 张
+        code, h2 = self.collect(
+            "P1", "req-mix-2", [t["attempt_id"] for t in self.tray("P1")]
+        )
+        self.assertEqual(code, 201, h2)
+        self.assertEqual([(s["job_id"], s["sheet_no"]) for s in h2["sheets"]], [(job_id, 4)])
+
+        # 再重启：盘空，两张交接单都可查，装订清单与出纸记录完整保留
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+        state = self.state()
+        self.assertEqual(self.tray("P1"), [])
+        handovers = state["handovers"]
+        self.assertEqual(len(handovers), 2)
+        by_id = {h["id"]: h for h in handovers}
+        self.assertEqual([s["sheet_no"] for s in by_id[h1["id"]]["sheets"]], [1, 2, 3])
+        self.assertEqual([s["sheet_no"] for s in by_id[h2["id"]]["sheets"]], [4])
+        job = self.job(job_id)
+        self.assertEqual([c["sheet_no"] for c in job["collation"]], [1, 2, 3, 4])
+        self.assertEqual(
+            len([r for r in state["records"] if r["job_id"] == job_id and r["status"] == "complete"]),
+            4,
+        )
+
+    def test_legacy_records_kept_out_of_tray(self):
+        """启用托盘前的完整出纸：记录保留，但不计入盘内。"""
+        job_id = self.finalize(self.make_doc("历史出纸", 2))["id"]
+        self.start(job_id, "P1")
+        job = self.print_sheet(job_id, 1)
+        self.assertEqual(job["status"], "completed")
+        # 模拟老库：这张纸没有托盘记录
+        conn = dbmod.connect(self.db_path)
+        try:
+            conn.execute("DELETE FROM tray_items")
+        finally:
+            conn.close()
+
+        state = self.state()
+        self.assertEqual(self.tray("P1"), [])
+        complete = [
+            r for r in state["records"]
+            if r["job_id"] == job_id and r["status"] == "complete"
+        ]
+        self.assertEqual(len(complete), 1, "出纸记录必须保留")
+        self.assertEqual([c["sheet_no"] for c in self.job(job_id)["collation"]], [1])
+
+        # 盘空，新作业照常开打
+        job2 = self.finalize(self.make_doc("新作业", 2))["id"]
+        code, _ = self.srv.post(f"/api/jobs/{job2}/start", {"printer_id": "P1"})
+        self.assertEqual(code, 200)
 
 
 class RestartTests(BaseCase):
@@ -495,6 +753,62 @@ class ConcurrencyTests(BaseCase):
         code, body = self.srv.post(f"/api/jobs/{job2}/start", {"printer_id": "P1"})
         self.assertEqual(code, 409, body)
         self.assertEqual(body["code"], "printer_busy")
+
+    def test_concurrent_collect_same_request_returns_one_handover(self):
+        """同一笔取纸并发重试：只开立一张交接单，都返回这张单。"""
+        job_id = self.finalize(self.make_doc("并发取纸", 4))["id"]
+        self.start(job_id, "P1")
+        self.print_sheet(job_id, 1)
+        self.print_sheet(job_id, 2)
+        expected = [t["attempt_id"] for t in self.tray("P1")]
+
+        results = []
+        lock = threading.Lock()
+
+        def worker():
+            code, body = self.collect("P1", "req-conc-same", expected)
+            with lock:
+                results.append((code, body))
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertTrue(all(code in (200, 201) for code, _ in results), results)
+        self.assertEqual(len({body["id"] for _, body in results}), 1, results)
+        self.assertEqual(len(self.state()["handovers"]), 1)
+        self.assertEqual(self.tray("P1"), [])
+
+    def test_concurrent_collect_different_requests_only_one_wins(self):
+        """不同请求号同时取同一台机的盘：只有一笔成功，其余重新核对。"""
+        job_id = self.finalize(self.make_doc("并发抢取", 4))["id"]
+        self.start(job_id, "P1")
+        self.print_sheet(job_id, 1)
+        self.print_sheet(job_id, 2)
+        expected = [t["attempt_id"] for t in self.tray("P1")]
+
+        results = []
+        lock = threading.Lock()
+
+        def worker(i):
+            code, body = self.collect("P1", f"req-conc-x{i}", expected)
+            with lock:
+                results.append((code, body))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        created = [body for code, body in results if code == 201]
+        self.assertEqual(len(created), 1, results)
+        others = [code for code, _ in results if code != 201]
+        self.assertTrue(all(code in (400, 409) for code in others), results)
+        self.assertEqual(len(self.state()["handovers"]), 1)
+        self.assertEqual(self.tray("P1"), [])
 
 
 class ServiceDirectTests(unittest.TestCase):

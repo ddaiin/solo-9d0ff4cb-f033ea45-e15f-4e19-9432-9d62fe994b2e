@@ -96,6 +96,54 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_in_progress_attempt
 CREATE INDEX IF NOT EXISTS ix_segments_job ON print_segments(job_id);
 CREATE INDEX IF NOT EXISTS ix_attempts_job ON sheet_attempts(job_id);
 CREATE INDEX IF NOT EXISTS ix_attempts_segment ON sheet_attempts(segment_id);
+
+-- 取纸交接单：一次“整叠取走”的凭证。request_id 是幂等键，
+-- 同一笔取纸重试时按它找回原交接单，不重复核销。
+CREATE TABLE IF NOT EXISTS handovers (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    printer_id   TEXT NOT NULL REFERENCES printers(id),
+    request_id   TEXT NOT NULL UNIQUE,
+    sheet_count  INTEGER NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+-- 交接单明细：这张单交接了哪些作业的哪些张。
+CREATE TABLE IF NOT EXISTS handover_items (
+    handover_id  INTEGER NOT NULL REFERENCES handovers(id) ON DELETE CASCADE,
+    attempt_id   INTEGER NOT NULL REFERENCES sheet_attempts(id),
+    job_id       INTEGER NOT NULL REFERENCES jobs(id),
+    sheet_no     INTEGER NOT NULL,
+    PRIMARY KEY (handover_id, attempt_id)
+);
+
+-- 出纸托盘：完整出纸的纸先入盘（collected_at 为空），
+-- 文印员整叠取走后核销（写下 collected_at 与 handover_id），行保留备查。
+-- 启用托盘前已有的出纸记录没有对应托盘行，自然不计入盘内。
+CREATE TABLE IF NOT EXISTS tray_items (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    printer_id   TEXT NOT NULL REFERENCES printers(id),
+    job_id       INTEGER NOT NULL REFERENCES jobs(id),
+    attempt_id   INTEGER NOT NULL UNIQUE REFERENCES sheet_attempts(id),
+    sheet_no     INTEGER NOT NULL,
+    front_page   INTEGER NOT NULL,
+    back_page    INTEGER,
+    stacked_at   TEXT NOT NULL,
+    collected_at TEXT,
+    handover_id  INTEGER REFERENCES handovers(id)
+);
+
+-- 盘内（未取走）纸张按机检索。
+CREATE INDEX IF NOT EXISTS ix_tray_active
+    ON tray_items(printer_id) WHERE collected_at IS NULL;
+
+-- 托盘容量兜底：盘内已达 3 张时拒绝再入盘（服务层已先行拦截）。
+CREATE TRIGGER IF NOT EXISTS trg_tray_capacity
+BEFORE INSERT ON tray_items
+WHEN (SELECT COUNT(*) FROM tray_items
+      WHERE printer_id = NEW.printer_id AND collected_at IS NULL) >= 3
+BEGIN
+    SELECT RAISE(ABORT, 'tray_full');
+END;
 """
 
 
@@ -118,7 +166,7 @@ def init_db(db_path: str) -> None:
             "INSERT OR IGNORE INTO printers(id, name, position) VALUES (?, ?, ?)",
             [("P1", "一号机", 1), ("P2", "二号机", 2)],
         )
-        conn.execute("PRAGMA user_version = 1")
+        conn.execute("PRAGMA user_version = 2")
     finally:
         conn.close()
 

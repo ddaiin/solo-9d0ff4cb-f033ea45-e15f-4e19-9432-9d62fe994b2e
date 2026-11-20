@@ -232,6 +232,30 @@ select {
 }
 .sheet-chip b { color: var(--ink); font-weight: 700; }
 
+.tray {
+  margin-top: 8px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: #fbf8f1;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+.tray .tray-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.tray-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.tray-list li { padding: 3px 0; border-top: 1px dotted var(--line); }
+.tray .actions { margin-top: 6px; }
+.warn-text { color: var(--warn); font-weight: 600; }
+
+.handovers { display: flex; flex-direction: column; gap: 8px; }
+.handover {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.handover .sheets { color: var(--muted); margin-top: 2px; }
+
 .table-wrap { overflow-x: auto; }table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; background: #faf7ef; white-space: nowrap; }
